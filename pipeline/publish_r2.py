@@ -1,0 +1,81 @@
+"""
+SkySensor Precip V2 — Atomic R2 Publisher (via least-privilege Worker upload endpoint)
+1. Uploads all 33 immutable PNGs to runs/<run_id>/frame_00..32.png
+2. ONLY AFTER all 33 PNGs succeed, atomically publishes latest/manifest.json
+3. Triggers server-side expiration of old runs/ older than --retain-hours (default 3 h)
+
+Requires ONLY 2 scoped secrets (PRECIP_UPLOAD_URL, PRECIP_UPLOAD_TOKEN) with zero global Cloudflare permissions.
+Supports --dry-run for 100% local validation.
+"""
+import argparse
+import json
+import os
+import urllib.request
+
+
+def http_req(url: str, method: str, token: str, data: bytes, content_type: str):
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": content_type,
+            "User-Agent": "SkySensor-Precip-Publisher/1.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, r.read().decode("utf-8", "ignore")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src-dir", required=True)
+    ap.add_argument("--retain-hours", type=float, default=3.0)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    manifest_path = os.path.join(args.src_dir, "latest", "manifest.json")
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+
+    run_id = manifest["run_id"]
+    frames = manifest["frames"]
+    assert len(frames) == 33, f"Expected 33 frames, got {len(frames)}"
+    for fr in frames:
+        fp = os.path.join(args.src_dir, fr["path"].replace("/", os.sep))
+        if not os.path.isfile(fp) or os.path.getsize(fp) < 100:
+            raise RuntimeError(f"Missing or corrupt frame: {fp}")
+
+    if args.dry_run:
+        print(f"[publish_r2] DRY-RUN OK: run={run_id}, 33 PNGs verified ({manifest['total_bytes']/1024:.1f} KB).")
+        return
+
+    base = os.environ["PRECIP_UPLOAD_URL"].rstrip("/")
+    token = os.environ["PRECIP_UPLOAD_TOKEN"]
+
+    # 1. Upload all 33 immutable PNGs first
+    for fr in frames:
+        key = fr["path"]
+        fp = os.path.join(args.src_dir, key.replace("/", os.sep))
+        with open(fp, "rb") as f:
+            raw = f.read()
+        status, _ = http_req(f"{base}/internal/r2/{key}", "PUT", token, raw, "image/png")
+        if status != 200:
+            raise RuntimeError(f"Failed uploading {key}: HTTP {status}")
+
+    # 2. Atomically publish latest/manifest.json ONLY after all 33 frames succeeded
+    m_bytes = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    status, _ = http_req(f"{base}/internal/r2/latest/manifest.json", "PUT", token, m_bytes, "application/json")
+    if status != 200:
+        raise RuntimeError(f"Failed publishing manifest.json: HTTP {status}")
+    print(f"[publish_r2] Atomically published run {run_id} (33 PNGs + latest/manifest.json)")
+
+    # 3. Expire old runs older than retain_hours
+    prune_body = json.dumps({"keep_run_id": run_id, "retain_hours": args.retain_hours}).encode("utf-8")
+    status, resp = http_req(f"{base}/internal/prune", "POST", token, prune_body, "application/json")
+    print(f"[publish_r2] Prune HTTP {status}: {resp}")
+
+
+if __name__ == "__main__":
+    main()

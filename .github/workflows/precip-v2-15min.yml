@@ -1,0 +1,56 @@
+name: Pan-European Precipitation V2 (15-min)
+
+on:
+  schedule:
+    # Offset by +4 min past :00/:15/:30/:45 to avoid GitHub cron queue spikes
+    # and allow EUMETNET OPERA ~4-10 min to publish the newest 15-min composite
+    - cron: '4,19,34,49 * * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: skysensor-precip-v2
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  generate-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout pipeline repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'pipeline/requirements.txt'
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r pipeline/requirements.txt
+
+      - name: Restore incremental OPERA/NWP cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/precip_v2_cache
+          key: precip-v2-cache-${{ github.run_id }}
+          restore-keys: |
+            precip-v2-cache-
+
+      - name: Generate 33 pan-European V2 precipitation PNGs (-2h..+6h)
+        run: |
+          python pipeline/generate_precip_v2.py \
+            --out-dir /tmp/precip_v2_out \
+            --cache-dir /tmp/precip_v2_cache
+
+      - name: Atomic publish to isolated R2 preview + expire old runs (>3h)
+        env:
+          PRECIP_UPLOAD_URL: ${{ secrets.PRECIP_UPLOAD_URL }}
+          PRECIP_UPLOAD_TOKEN: ${{ secrets.PRECIP_UPLOAD_TOKEN }}
+        run: |
+          python pipeline/publish_r2.py \
+            --src-dir /tmp/precip_v2_out \
+            --retain-hours 3.0
