@@ -175,7 +175,7 @@ def find_latest_icond2_run(t0_dt: datetime) -> datetime | None:
         for hh in hours:
             rdt = base_day.replace(hour=int(hh))
             lead_h = int((t0_dt - rdt).total_seconds() // 3600)
-            if 1 <= lead_h <= 36:
+            if 0 <= lead_h <= 42:
                 candidates.append((rdt, lead_h))
     candidates.sort(key=lambda x: x[0], reverse=True)
     for rdt, lead_h in candidates[:6]:
@@ -287,8 +287,19 @@ def get_dmi_dini_24_cached(t0_dt: datetime, cache_dir: str):
             np.save(mask_path, in_dom)
         return rem, in_dom
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        res = list(ex.map(load_cum, times))
+    # Polite sequential fetch with retry on 429 to respect DMI EDR rate limits
+    res = []
+    for dt in times:
+        for attempt in range(3):
+            try:
+                res.append(load_cum(dt))
+                time.sleep(0.35)
+                break
+            except Exception as e:
+                if "429" in str(e) and attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                raise
     in_dom = res[0][1]
     cums = [r[0] for r in res]
     hourly = [np.clip(cums[i] - cums[i - 1], 0.0, 150.0) for i in range(1, len(cums))]  # h0..h0+7h
