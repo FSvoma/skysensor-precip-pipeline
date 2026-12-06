@@ -14,13 +14,19 @@ Fixes applied after visual audit:
 """
 import argparse
 import bz2
+import email.utils
+import http.client
 import io
 import json
 import os
+import random
 import re
+import socket
+import ssl
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -72,10 +78,49 @@ STOPS_RGBA = np.array([
 ], dtype=np.float32)
 
 
-def fetch_bytes(url: str, timeout: int = 35) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "SkySensor-Precip-V2/1.1"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+def _parse_retry_after(header_val: str | None) -> float | None:
+    if not header_val:
+        return None
+    val = header_val.strip()
+    try:
+        return max(0.0, min(30.0, float(val)))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, min(30.0, (dt - datetime.now(timezone.utc)).total_seconds()))
+    except Exception:
+        return None
+
+
+def fetch_bytes(url: str, timeout: int = 35, max_retries: int = 3) -> bytes:
+    """HTTP GET with up to 3 retries on transient network/SSL/timeout, HTTP 429, and HTTP 5xx."""
+    last_err = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, headers={"User-Agent": "SkySensor-Precip-V2/1.1"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code != 429 and not (500 <= e.code <= 599):
+                raise
+            if attempt >= max_retries:
+                raise
+            ra = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+            delay = ra if ra is not None else (1.5 * (2 ** attempt) + random.uniform(0.0, 0.5))
+            print(f"[RETRY] HTTP {e.code} on {url[:80]} (attempt {attempt + 1}/{max_retries}, wait {delay:.1f}s)", file=sys.stderr)
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ssl.SSLError, http.client.HTTPException, ConnectionError, OSError) as e:
+            last_err = e
+            if attempt >= max_retries:
+                raise
+            delay = 1.5 * (2 ** attempt) + random.uniform(0.0, 0.5)
+            print(f"[RETRY] Transient {type(e).__name__} on {url[:80]} (attempt {attempt + 1}/{max_retries}, wait {delay:.1f}s)", file=sys.stderr)
+            time.sleep(delay)
+    raise last_err
 
 
 def field_to_rgba(mmh: np.ndarray) -> np.ndarray:
@@ -290,16 +335,8 @@ def get_dmi_dini_33_cached(t0_dt: datetime, cache_dir: str):
 
     res = []
     for dt in times:
-        for attempt in range(3):
-            try:
-                res.append(load_cum(dt))
-                time.sleep(0.35)
-                break
-            except Exception as e:
-                if "429" in str(e) and attempt < 2:
-                    time.sleep(2.0 * (attempt + 1))
-                    continue
-                raise
+        res.append(load_cum(dt))
+        time.sleep(0.35)
 
     in_dom = res[0][1]
     cums = [r[0] for r in res]

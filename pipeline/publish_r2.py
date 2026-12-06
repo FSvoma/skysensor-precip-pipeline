@@ -8,24 +8,72 @@ Requires ONLY 2 scoped secrets (PRECIP_UPLOAD_URL, PRECIP_UPLOAD_TOKEN) with zer
 Supports --dry-run for 100% local validation.
 """
 import argparse
+import email.utils
+import http.client
 import json
 import os
+import random
+import socket
+import ssl
+import sys
+import time
+import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 
 
-def http_req(url: str, method: str, token: str, data: bytes, content_type: str):
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": content_type,
-            "User-Agent": "SkySensor-Precip-Publisher/1.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return r.status, r.read().decode("utf-8", "ignore")
+def _parse_retry_after(header_val: str | None) -> float | None:
+    if not header_val:
+        return None
+    val = header_val.strip()
+    try:
+        return max(0.0, min(30.0, float(val)))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, min(30.0, (dt - datetime.now(timezone.utc)).total_seconds()))
+    except Exception:
+        return None
+
+
+def http_req(url: str, method: str, token: str, data: bytes, content_type: str, max_retries: int = 3):
+    """HTTP PUT/POST with up to 3 retries on transient network/SSL/timeout, HTTP 429, and HTTP 5xx."""
+    last_err = None
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": content_type,
+                "User-Agent": "SkySensor-Precip-Publisher/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read().decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            last_err = e
+            if e.code != 429 and not (500 <= e.code <= 599):
+                raise
+            if attempt >= max_retries:
+                raise
+            ra = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
+            delay = ra if ra is not None else (1.5 * (2 ** attempt) + random.uniform(0.0, 0.5))
+            print(f"[RETRY] {method} HTTP {e.code} on {url} (attempt {attempt + 1}/{max_retries}, wait {delay:.1f}s)", file=sys.stderr)
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ssl.SSLError, http.client.HTTPException, ConnectionError, OSError) as e:
+            last_err = e
+            if attempt >= max_retries:
+                raise
+            delay = 1.5 * (2 ** attempt) + random.uniform(0.0, 0.5)
+            print(f"[RETRY] {method} {type(e).__name__} on {url} (attempt {attempt + 1}/{max_retries}, wait {delay:.1f}s)", file=sys.stderr)
+            time.sleep(delay)
+    raise last_err
 
 
 def main():
