@@ -90,10 +90,19 @@ def main():
     run_id = manifest["run_id"]
     frames = manifest["frames"]
     assert len(frames) == 33, f"Expected 33 frames, got {len(frames)}"
-    for fr in frames:
+    prev_epoch = -1
+    for idx, fr in enumerate(frames):
         fp = os.path.join(args.src_dir, fr["path"].replace("/", os.sep))
         if not os.path.isfile(fp) or os.path.getsize(fp) < 100:
             raise RuntimeError(f"Missing or corrupt frame: {fp}")
+        with open(fp, "rb") as f:
+            sig = f.read(8)
+        if sig != b"\x89PNG\r\n\x1a\n":
+            raise RuntimeError(f"Invalid PNG signature in {fp}")
+        ep = int(fr["epoch_ms"])
+        if ep <= prev_epoch:
+            raise RuntimeError(f"Non-monotonic frame timestamp at idx={idx}: {ep} <= {prev_epoch}")
+        prev_epoch = ep
 
     if args.dry_run:
         print(f"[publish_r2] DRY-RUN OK: run={run_id}, 33 PNGs verified ({manifest['total_bytes']/1024:.1f} KB).")
@@ -114,12 +123,43 @@ def main():
 
     # 2. Atomically publish latest/manifest.json ONLY after all 33 frames succeeded
     m_bytes = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    status, _ = http_req(f"{base}/internal/r2/latest/manifest.json", "PUT", token, m_bytes, "application/json")
+    try:
+        status, resp = http_req(f"{base}/internal/r2/latest/manifest.json", "PUT", token, m_bytes, "application/json")
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", "ignore")
+        raise RuntimeError(f"Failed publishing manifest.json: HTTP {e.code} {err_body}") from e
     if status != 200:
-        raise RuntimeError(f"Failed publishing manifest.json: HTTP {status}")
+        raise RuntimeError(f"Failed publishing manifest.json: HTTP {status} {resp}")
     print(f"[publish_r2] Atomically published run {run_id} (33 PNGs + latest/manifest.json)")
 
-    # 3. Expire old runs older than retain_hours
+    # 3. Post-publish read-back integrity & freshness verification (prevents silent false-green runs)
+    def verify_get(url: str, method: str = "GET"):
+        req = urllib.request.Request(url, method=method, headers={"User-Agent": "SkySensor-Precip-Verifier/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.headers.get("Content-Type", ""), r.read()
+
+    m_status, _, m_raw = verify_get(f"{base}/precip-v2/latest/manifest.json?cb={int(time.time())}")
+    if m_status != 200:
+        raise RuntimeError(f"Post-publish manifest read-back failed: HTTP {m_status}")
+    live_m = json.loads(m_raw.decode("utf-8"))
+    if live_m.get("run_id") != run_id or live_m.get("generated_at_utc") != manifest["generated_at_utc"]:
+        raise RuntimeError(
+            f"Post-publish manifest mismatch: expected {run_id}/{manifest['generated_at_utc']}, "
+            f"got {live_m.get('run_id')}/{live_m.get('generated_at_utc')}"
+        )
+    for check_idx in (0, 8, 32):
+        fr_path = frames[check_idx]["path"]
+        f_status, f_ct, _ = verify_get(f"{base}/precip-v2/{fr_path}", method="HEAD")
+        if f_status != 200 or "image/png" not in f_ct:
+            raise RuntimeError(f"Post-publish frame check failed for {fr_path}: HTTP {f_status} ({f_ct})")
+
+    try:
+        h_status, _, h_raw = verify_get(f"{base}/precip-v2/health")
+        print(f"[publish_r2] Post-publish health HTTP {h_status}: {h_raw.decode('utf-8', 'ignore')[:300]}")
+    except urllib.error.HTTPError as he:
+        print(f"[publish_r2] WARN: Post-publish health HTTP {he.code}: {he.read().decode('utf-8', 'ignore')[:300]}", file=sys.stderr)
+
+    # 4. Expire old runs older than retain_hours
     prune_body = json.dumps({"keep_run_id": run_id, "retain_hours": args.retain_hours}).encode("utf-8")
     status, resp = http_req(f"{base}/internal/prune", "POST", token, prune_body, "application/json")
     print(f"[publish_r2] Prune HTTP {status}: {resp}")

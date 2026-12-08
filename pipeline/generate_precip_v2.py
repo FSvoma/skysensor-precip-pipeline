@@ -212,9 +212,10 @@ def get_opera_frame_cached(dt: datetime, cache_dir: str):
 
 def find_latest_icond2_run(t0_dt: datetime):
     try:
-        html = fetch_bytes("https://opendata.dwd.de/weather/nwp/icon-d2/grib/", timeout=12).decode("utf-8", "ignore")
+        html = fetch_bytes("https://opendata.dwd.de/weather/nwp/icon-d2/grib/", timeout=12, max_retries=1).decode("utf-8", "ignore")
         hours = sorted(set(re.findall(r'href="(\d\d)/"', html)), reverse=True)
-    except Exception:
+    except Exception as e:
+        print(f"[WARN] DWD ICON-D2 regular-lat-lon index unavailable ({e})", file=sys.stderr)
         return None
     candidates = []
     for day_off in [0, -1]:
@@ -300,7 +301,7 @@ def get_icond2_33_cached(t0_dt: datetime, cache_dir: str):
 
 
 def get_dmi_dini_33_cached(t0_dt: datetime, cache_dir: str):
-    """Fetch DMI HARMONIE-AROME DINI 2.0 km covering -2 h .. +6 h (33 steps) politely."""
+    """Fetch DMI HARMONIE-AROME DINI 2.0 km covering -2 h .. +6 h (33 steps) politely & resiliently."""
     os.makedirs(os.path.join(cache_dir, "dmi_v21"), exist_ok=True)
     mask_path = os.path.join(cache_dir, "dmi_v21", "mask.npy")
     h0 = (t0_dt - timedelta(hours=2)).replace(minute=0, second=0, microsecond=0)
@@ -310,7 +311,7 @@ def get_dmi_dini_33_cached(t0_dt: datetime, cache_dir: str):
         ts = dt.strftime("%Y%m%dT%H")
         cpath = os.path.join(cache_dir, "dmi_v21", f"dmi_cum_{ts}.npy")
         if os.path.exists(cpath) and os.path.exists(mask_path):
-            return np.load(cpath), np.load(mask_path)
+            return np.load(cpath), np.load(mask_path), False
         t_str = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         url = (
             "https://opendataapi.dmi.dk/v1/forecastedr/collections/harmonie_dini_sf/cube"
@@ -319,7 +320,7 @@ def get_dmi_dini_33_cached(t0_dt: datetime, cache_dir: str):
             f"&datetime={t_str}"
             "&crs=native&f=CoverageJSON"
         )
-        j = json.loads(fetch_bytes(url, timeout=60).decode("utf-8"))
+        j = json.loads(fetch_bytes(url, timeout=60, max_retries=4).decode("utf-8"))
         ax_x, ax_y = j["domain"]["axes"]["x"], j["domain"]["axes"]["y"]
         nx, ny = int(ax_x["num"]), int(ax_y["num"])
         col = (DMI_X_KM - float(ax_x["start"])) / (float(ax_x["stop"]) - float(ax_x["start"])) * (nx - 1)
@@ -331,15 +332,36 @@ def get_dmi_dini_33_cached(t0_dt: datetime, cache_dir: str):
         np.save(cpath, rem)
         if not os.path.exists(mask_path):
             np.save(mask_path, in_dom)
-        return rem, in_dom
+        return rem, in_dom, True
 
-    res = []
+    cums = []
+    in_dom = None
+    ok_count = 0
     for dt in times:
-        res.append(load_cum(dt))
-        time.sleep(0.35)
+        try:
+            rem, dom, fetched = load_cum(dt)
+            cums.append(rem)
+            if in_dom is None:
+                in_dom = dom
+            ok_count += 1
+            if fetched:
+                time.sleep(0.55)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                print(f"[WARN] DMI hour {dt:%Y-%m-%dT%H:00Z} returned 404 (rolled off), interpolating", file=sys.stderr)
+                cums.append(None)
+                continue
+            raise
+    if ok_count < 6 or in_dom is None:
+        raise RuntimeError(f"DMI HARMONIE DINI insufficient hours ({ok_count}/{len(times)})")
 
-    in_dom = res[0][1]
-    cums = [r[0] for r in res]
+    # Fill any isolated missing cumulative hours (e.g. rolled-off h0-1h) so diffs remain clean
+    valid_indices = [i for i, c in enumerate(cums) if c is not None]
+    for i in range(len(cums)):
+        if cums[i] is None:
+            nearest = min(valid_indices, key=lambda j: abs(j - i))
+            cums[i] = cums[nearest]
+
     hourly = [np.clip(cums[i] - cums[i - 1], 0.0, 150.0) for i in range(1, len(cums))]
     out = []
     for i in range(33):
@@ -410,21 +432,35 @@ def main():
     run_id = t0_dt.strftime("%Y%m%dT%H%MZ")
     obs_age_min = round((now_utc - t0_dt).total_seconds() / 60.0, 1)
     print(f"[precip-v2.1] Run {run_id} (obs_age={obs_age_min} min)")
+    if not args.t0_utc and obs_age_min > 90.0:
+        raise RuntimeError(f"OPERA observation too stale ({obs_age_min} min > 90 min limit); aborting to preserve last valid data.")
 
     # 1. Fetch NWP mosaic across FULL -2 h .. +6 h (33 steps) so areas outside OPERA radar coverage
     #    (Atlantic, Norwegian Sea, Black Sea, E. Europe) are seamlessly covered at T0 too!
+    #    Each NWP source is isolated so a temporary outage of any single provider never blocks the engine.
     sources_status = {"opera_2km": "ok", "icon_eu_6_5km": "failed", "dmi_harmonie_2km": "failed", "icon_d2_2_2km": "failed"}
+    source_meta = {}
 
-    eu_33 = get_iconeu_33_cached(t0_dt, args.cache_dir)
-    sources_status["icon_eu_6_5km"] = "ok"
-    mosaic_33 = eu_33.copy()
+    mosaic_33 = np.zeros((33, H, W), dtype=np.float32)
+    nwp_ok_count = 0
+
+    try:
+        eu_33 = get_iconeu_33_cached(t0_dt, args.cache_dir)
+        mosaic_33 = eu_33.copy()
+        sources_status["icon_eu_6_5km"] = "ok"
+        nwp_ok_count += 1
+    except Exception as e:
+        source_meta["icon_eu_error"] = str(e)[:160]
+        print(f"[WARN] DWD ICON-EU WCS failed ({e}), relying on high-res NWP sources", file=sys.stderr)
 
     try:
         dmi_33, dmi_mask = get_dmi_dini_33_cached(t0_dt, args.cache_dir)
         w_dmi = cosine_feather_weight(dmi_mask, feather_px=48.0)
         mosaic_33 = w_dmi[None, :, :] * dmi_33 + (1.0 - w_dmi[None, :, :]) * mosaic_33
         sources_status["dmi_harmonie_2km"] = "ok"
+        nwp_ok_count += 1
     except Exception as e:
+        source_meta["dmi_error"] = str(e)[:160]
         print(f"[WARN] DMI HARMONIE DINI failed ({e}), falling back to ICON-D2/ICON-EU", file=sys.stderr)
 
     icond2_run = None
@@ -434,12 +470,19 @@ def main():
             w_d2 = cosine_feather_weight(d2_mask, feather_px=42.0)
             mosaic_33 = w_d2[None, :, :] * d2_33 + (1.0 - w_d2[None, :, :]) * mosaic_33
             sources_status["icon_d2_2_2km"] = "ok"
+            nwp_ok_count += 1
     except Exception as e:
+        source_meta["icond2_error"] = str(e)[:160]
         print(f"[WARN] DWD ICON-D2 failed ({e}), falling back to HARMONIE/ICON-EU", file=sys.stderr)
+
+    if nwp_ok_count == 0:
+        raise RuntimeError("All NWP sources failed (ICON-EU, DMI HARMONIE, ICON-D2); aborting to preserve last valid data.")
 
     # 2. Fetch OPERA 2 km (-2 h .. T0, 9 frames) WITH physical radar coverage mask
     obs_times = [t0_dt + timedelta(minutes=15 * i) for i in range(-8, 1)]
     obs_fused = []
+    opera_ok_frames = 0
+    opera_t0_ok = False
     for idx, dt in enumerate(obs_times):
         try:
             op_mmh, op_mask = get_opera_frame_cached(dt, args.cache_dir)
@@ -448,9 +491,17 @@ def main():
             w_rad = cosine_feather_weight(op_mask, feather_px=24.0)
             fused = w_rad * op_mmh + (1.0 - w_rad) * mosaic_33[idx]
             obs_fused.append(fused.astype(np.float32))
+            opera_ok_frames += 1
+            if idx == len(obs_times) - 1:
+                opera_t0_ok = True
         except Exception as e:
             print(f"[WARN] Missing OPERA {dt}: {e}; using previous/mosaic", file=sys.stderr)
             obs_fused.append(obs_fused[-1] if obs_fused else mosaic_33[idx])
+    source_meta["opera_frames_ok"] = opera_ok_frames
+    if opera_ok_frames == 0:
+        raise RuntimeError("Zero OPERA radar frames downloaded; aborting to preserve last valid data.")
+    if not opera_t0_ok or opera_ok_frames < 5:
+        sources_status["opera_2km"] = "degraded"
     obs_stack = np.stack(obs_fused, axis=0)
     nwp_24 = mosaic_33[9:33]
 
@@ -534,6 +585,7 @@ def main():
         "size_px": [W, H],
         "cadence_min": 15,
         "sources": sources_status,
+        "source_meta": source_meta,
         "icond2_run_utc": icond2_run,
         "total_bytes": total_bytes,
         "runtime_sec": round(time.perf_counter() - t_start, 1),

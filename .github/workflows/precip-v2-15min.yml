@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: skysensor-precip-v2
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
